@@ -69,8 +69,16 @@ impl Args {
             ..Args::default()
         };
         for (name, default) in &df.global_args {
+            // Global defaults see the automatic platform arguments too: Docker
+            // defines them in the global scope, so `ARG FLAVOR=$TARGETARCH`
+            // resolves the same way a `FROM $TARGETARCH` expansion does.
             let value = args.value(name, default.as_deref(), df.escape, &|n| {
-                args.globals.get(n).cloned().flatten()
+                args.globals.get(n).cloned().flatten().or_else(|| {
+                    platform_args()
+                        .into_iter()
+                        .find(|(k, _)| k == n)
+                        .map(|(_, v)| v)
+                })
             })?;
             args.globals.insert(name.clone(), value);
         }
@@ -581,6 +589,26 @@ mod tests {
         );
         let given = BTreeMap::from([("BASE".to_string(), "quay.io/x/y".to_string())]);
         assert_eq!(pulled_images(&df, given).unwrap()[0], "quay.io/x/y");
+    }
+
+    #[test]
+    fn pulled_images_resolve_platform_args_in_global_defaults() {
+        // A global ARG default can use the automatic platform arguments, the
+        // same expansion a direct `FROM example/app:$TARGETARCH` gets.
+        let text = "ARG FLAVOR=$TARGETARCH\nFROM example/app:$FLAVOR\n";
+        let df = parse(text, "Dockerfile").unwrap();
+        let arch = platform_args()
+            .into_iter()
+            .find(|(k, _)| k == "TARGETARCH")
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(
+            pulled_images(&df, BTreeMap::new()).unwrap(),
+            [format!("example/app:{arch}")]
+        );
+        // An explicitly supplied build argument still overrides the default.
+        let given = BTreeMap::from([("FLAVOR".to_string(), "debug".to_string())]);
+        assert_eq!(pulled_images(&df, given).unwrap(), ["example/app:debug"]);
     }
 
     fn run(lines: &[&str], given: &[(&str, &str)]) -> (ImageConfig, Stage, Args, Vec<Action>) {
