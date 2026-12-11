@@ -68,9 +68,16 @@ impl Args {
             given,
             ..Args::default()
         };
+        // A default can name an earlier global or, as in `FROM`, a platform argument.
+        let platform = platform_args();
         for (name, default) in &df.global_args {
             let value = args.value(name, default.as_deref(), df.escape, &|n| {
-                args.globals.get(n).cloned().flatten()
+                args.globals.get(n).cloned().flatten().or_else(|| {
+                    platform
+                        .iter()
+                        .find(|(k, _)| k == n)
+                        .map(|(_, v)| v.clone())
+                })
             })?;
             args.globals.insert(name.clone(), value);
         }
@@ -581,6 +588,31 @@ mod tests {
         );
         let given = BTreeMap::from([("BASE".to_string(), "quay.io/x/y".to_string())]);
         assert_eq!(pulled_images(&df, given).unwrap()[0], "quay.io/x/y");
+    }
+
+    #[test]
+    fn global_arg_default_expands_platform_args() {
+        let arch = platform_args()
+            .into_iter()
+            .find(|(k, _)| k == "TARGETARCH")
+            .map(|(_, v)| v)
+            .unwrap();
+        let df = parse(
+            "ARG FLAVOR=$TARGETARCH\nFROM example/app:$FLAVOR\n",
+            "Dockerfile",
+        )
+        .unwrap();
+        assert_eq!(
+            pulled_images(&df, BTreeMap::new()).unwrap(),
+            [format!("example/app:{arch}")]
+        );
+        let direct = parse("FROM example/app:$TARGETARCH\n", "Dockerfile").unwrap();
+        assert_eq!(
+            pulled_images(&df, BTreeMap::new()).unwrap(),
+            pulled_images(&direct, BTreeMap::new()).unwrap()
+        );
+        let given = BTreeMap::from([("FLAVOR".to_string(), "slim".to_string())]);
+        assert_eq!(pulled_images(&df, given).unwrap(), ["example/app:slim"]);
     }
 
     fn run(lines: &[&str], given: &[(&str, &str)]) -> (ImageConfig, Stage, Args, Vec<Action>) {
