@@ -327,24 +327,56 @@ fn heredoc_markers(line: &str) -> Vec<Heredoc> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(at) = rest.find("<<") {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            // A `<<` inside a quoted argument is text, as the shell reads it.
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if q == b'"' && c == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            None if c == b'\'' || c == b'"' => {
+                quote = Some(c);
+                i += 1;
+                continue;
+            }
+            None if c == b'\\' => {
+                i += 2;
+                continue;
+            }
+            None => {}
+        }
         // Only at the start of a word: `$((1<<2))` is no heredoc.
-        let starts_word = rest[..at].chars().last().is_none_or(char::is_whitespace);
-        let after = &rest[at + 2..];
-        rest = after;
-        if !starts_word {
+        let starts_word = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if c != b'<' || bytes.get(i + 1) != Some(&b'<') || !starts_word {
+            i += 1;
             continue;
         }
-        let (strip_tabs, after) = match after.strip_prefix('-') {
-            Some(a) => (true, a),
-            None => (false, after),
-        };
-        let name = after.trim_start_matches(['"', '\'']);
-        let word: String = name
+        i += 2;
+        let strip_tabs = bytes.get(i) == Some(&b'-');
+        if strip_tabs {
+            i += 1;
+        }
+        // The delimiter may be quoted, as in `<<'EOF'`; its quotes end with it.
+        while matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            i += 1;
+        }
+        let word: String = line[i..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
+        i += word.len();
+        while matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            i += 1;
+        }
         if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
             out.push(Heredoc { word, strip_tabs });
         }
@@ -834,6 +866,33 @@ mod tests {
             one("RUN echo $((1<<2)) <<9").cmd,
             Cmd::Run(Form::Shell("echo $((1<<2)) <<9".into()))
         );
+        // Not heredocs: `<<` inside a quoted argument.
+        assert_eq!(
+            one("RUN printf '%s\\n' 'write <<EOF here'").cmd,
+            Cmd::Run(Form::Shell("printf '%s\\n' 'write <<EOF here'".into()))
+        );
+        assert_eq!(
+            one("RUN echo \"a \\\" <<EOF\" b").cmd,
+            Cmd::Run(Form::Shell("echo \"a \\\" <<EOF\" b".into()))
+        );
+    }
+
+    #[test]
+    fn heredoc_with_quoted_delimiter_after_quoted_text() {
+        let df = parse(
+            "FROM alpine\nRUN echo 'x' && cat <<'EOF' > /f\n$HOME '\nEOF\nCMD x\n",
+            "Dockerfile",
+        )
+        .unwrap();
+        let i = &df.stages[0].instructions;
+        assert_eq!(
+            i[0].cmd,
+            Cmd::Run(Form::Shell(
+                "echo 'x' && cat <<'EOF' > /f\n$HOME '\nEOF".into()
+            ))
+        );
+        assert_eq!(i.len(), 2);
+        assert!(error("FROM a\nRUN echo 'x' <<\"EOF\"\necho").contains("the heredoc EOF"));
     }
 
     #[test]
