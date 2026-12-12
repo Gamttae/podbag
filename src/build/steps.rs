@@ -5,6 +5,7 @@ use super::dockerfile::{Cmd, Dockerfile, Form, Instruction};
 use super::shell;
 use crate::image::ImageConfig;
 use crate::{Error, ErrorKind, Result};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Build arguments that need no `ARG` to reach `RUN`, and stay out of the cache key.
@@ -68,18 +69,15 @@ impl Args {
             given,
             ..Args::default()
         };
+        let platform = OnceCell::new();
         for (name, default) in &df.global_args {
-            // Global defaults see the automatic platform arguments too: Docker
-            // defines them in the global scope, so `ARG FLAVOR=$TARGETARCH`
-            // resolves the same way a `FROM $TARGETARCH` expansion does.
-            let value = args.value(name, default.as_deref(), df.escape, &|n| {
-                args.globals.get(n).cloned().flatten().or_else(|| {
-                    platform_args()
-                        .into_iter()
-                        .find(|(k, _)| k == n)
-                        .map(|(_, v)| v)
-                })
-            })?;
+            let value = args.value(
+                name,
+                default.as_deref(),
+                df.escape,
+                &platform,
+                &|argument_name| args.lookup_global(argument_name, &platform),
+            )?;
             args.globals.insert(name.clone(), value);
         }
         Ok(args)
@@ -92,6 +90,7 @@ impl Args {
         name: &str,
         default: Option<&str>,
         escape: char,
+        platform: &OnceCell<Vec<(String, String)>>,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<String>> {
         if let Some(v) = self.given.get(name) {
@@ -100,10 +99,30 @@ impl Args {
         if let Some(d) = default {
             return Ok(Some(shell::expand(d, escape, lookup)?));
         }
-        Ok(platform_args()
-            .into_iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v))
+        Ok(Self::lookup_platform(name, platform))
+    }
+
+    fn lookup_platform(
+        argument_name: &str,
+        platform: &OnceCell<Vec<(String, String)>>,
+    ) -> Option<String> {
+        platform
+            .get_or_init(platform_args)
+            .iter()
+            .find(|(platform_key, _)| platform_key == argument_name)
+            .map(|(_, platform_value)| platform_value.clone())
+    }
+
+    fn lookup_global(
+        &self,
+        argument_name: &str,
+        platform: &OnceCell<Vec<(String, String)>>,
+    ) -> Option<String> {
+        self.globals
+            .get(argument_name)
+            .cloned()
+            .flatten()
+            .or_else(|| Self::lookup_platform(argument_name, platform))
     }
 
     fn mark(&mut self, name: &str) {
@@ -117,14 +136,9 @@ impl Args {
         for n in shell::names_in(word, escape) {
             self.mark(&n);
         }
-        let platform = platform_args();
-        shell::expand(word, escape, &|n| {
-            self.globals.get(n).cloned().flatten().or_else(|| {
-                platform
-                    .iter()
-                    .find(|(k, _)| k == n)
-                    .map(|(_, v)| v.clone())
-            })
+        let platform = OnceCell::new();
+        shell::expand(word, escape, &|argument_name| {
+            self.lookup_global(argument_name, &platform)
         })
     }
 
@@ -311,12 +325,17 @@ pub fn apply(
             }
         }
         Cmd::Arg(list) => {
+            let platform = OnceCell::new();
             for (name, default) in list {
                 args.mark(name);
                 let from_global = args.globals.get(name).cloned().flatten();
-                let value = match args.value(name, default.as_deref(), escape, &|n| {
-                    stage.lookup(config, n)
-                })? {
+                let value = match args.value(
+                    name,
+                    default.as_deref(),
+                    escape,
+                    &platform,
+                    &|argument_name| stage.lookup(config, argument_name),
+                )? {
                     Some(v) => Some(v),
                     None => from_global,
                 };
@@ -592,23 +611,38 @@ mod tests {
     }
 
     #[test]
-    fn pulled_images_resolve_platform_args_in_global_defaults() {
-        // A global ARG default can use the automatic platform arguments, the
-        // same expansion a direct `FROM example/app:$TARGETARCH` gets.
-        let text = "ARG FLAVOR=$TARGETARCH\nFROM example/app:$FLAVOR\n";
-        let df = parse(text, "Dockerfile").unwrap();
+    fn pulled_images_resolve_platform_args_in_global_defaults() -> Result<()> {
+        let direct = parse("FROM example/app:$TARGETARCH\n", "Dockerfile.direct")?;
+        let indirect = parse(
+            "ARG FLAVOR=$TARGETARCH\nFROM example/app:$FLAVOR\n",
+            "Dockerfile.indirect",
+        )?;
         let arch = platform_args()
             .into_iter()
-            .find(|(k, _)| k == "TARGETARCH")
-            .map(|(_, v)| v)
-            .unwrap();
-        assert_eq!(
-            pulled_images(&df, BTreeMap::new()).unwrap(),
-            [format!("example/app:{arch}")]
-        );
-        // An explicitly supplied build argument still overrides the default.
+            .find(|(platform_key, _)| platform_key == "TARGETARCH")
+            .map(|(_, platform_value)| platform_value)
+            .ok_or_else(|| {
+                invalid(
+                    0,
+                    "automatic platform arguments lack TARGETARCH".to_string(),
+                )
+            })?;
+        let direct_images = pulled_images(&direct, BTreeMap::new())?;
+        assert_eq!(direct_images, [format!("example/app:{arch}")]);
+        assert_eq!(pulled_images(&indirect, BTreeMap::new())?, direct_images);
+
         let given = BTreeMap::from([("FLAVOR".to_string(), "debug".to_string())]);
-        assert_eq!(pulled_images(&df, given).unwrap(), ["example/app:debug"]);
+        assert_eq!(pulled_images(&indirect, given)?, ["example/app:debug"]);
+
+        let custom = parse(
+            "ARG TARGETARCH=custom\nARG FLAVOR=$TARGETARCH\nFROM example/app:$FLAVOR\n",
+            "Dockerfile.custom",
+        )?;
+        assert_eq!(
+            pulled_images(&custom, BTreeMap::new())?,
+            ["example/app:custom"]
+        );
+        Ok(())
     }
 
     fn run(lines: &[&str], given: &[(&str, &str)]) -> (ImageConfig, Stage, Args, Vec<Action>) {
