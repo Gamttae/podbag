@@ -318,6 +318,9 @@ struct Heredoc {
 
 /// The heredoc markers of a `RUN`, `COPY` or `ADD` line.
 fn heredoc_markers(line: &str) -> Vec<Heredoc> {
+    if !line.contains("<<") {
+        return Vec::new();
+    }
     let keyword = line
         .split_whitespace()
         .next()
@@ -330,27 +333,31 @@ fn heredoc_markers(line: &str) -> Vec<Heredoc> {
     // Scan with shell quoting in mind: a `<<EOF` inside a quoted argument is
     // literal text, not a heredoc. Quoted delimiters (`<<'EOF'`, `<<"EOF"`)
     // still count: the marker itself sits outside the quotes.
-    let mut single = false;
-    let mut double = false;
+    let mut in_single_quotes = false;
+    let mut in_double_quotes = false;
     let mut escaped = false;
-    let mut prev: Option<char> = None;
+    let mut previous_char: Option<char> = None;
     let mut chars = line.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if escaped {
             escaped = false;
-        } else if c == '\\' && !single {
+        } else if c == '\\' && !in_single_quotes {
             escaped = true;
-        } else if c == '\'' && !double {
-            single = !single;
-        } else if c == '"' && !single {
-            double = !double;
-        } else if c == '<' && !single && !double && chars.peek().is_some_and(|&(_, n)| n == '<') {
+        } else if c == '\'' && !in_double_quotes {
+            in_single_quotes = !in_single_quotes;
+        } else if c == '"' && !in_single_quotes {
+            in_double_quotes = !in_double_quotes;
+        } else if c == '<'
+            && !in_single_quotes
+            && !in_double_quotes
+            && chars.peek().is_some_and(|&(_, n)| n == '<')
+        {
             // Only at the start of a word: `$((1<<2))` is no heredoc.
-            let starts_word = prev.is_none_or(char::is_whitespace);
+            let starts_word = previous_char.is_none_or(char::is_whitespace);
             chars.next();
             let after = &line[i + 2..];
             if !starts_word {
-                prev = Some('<');
+                previous_char = Some('<');
                 continue;
             }
             let (strip_tabs, after) = match after.strip_prefix('-') {
@@ -365,10 +372,10 @@ fn heredoc_markers(line: &str) -> Vec<Heredoc> {
             if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                 out.push(Heredoc { word, strip_tabs });
             }
-            prev = Some('<');
+            previous_char = Some('<');
             continue;
         }
-        prev = Some(c);
+        previous_char = Some(c);
     }
     out
 }
@@ -858,28 +865,43 @@ mod tests {
     }
 
     #[test]
-    fn heredoc_markers_respect_shell_quoting() {
-        // A literal `<<EOF` inside a quoted argument is text, not a heredoc.
-        let df = parse(
-            "FROM scratch\nRUN printf '%s\\n' 'write <<EOF here'\n",
-            "Dockerfile",
-        )
-        .unwrap();
-        assert_eq!(df.stages.len(), 1);
-        assert_eq!(
-            df.stages[0].instructions[0].cmd,
-            Cmd::Run(Form::Shell("printf '%s\\n' 'write <<EOF here'".into()))
+    fn heredoc_markers_respect_shell_quoting() -> Result<()> {
+        for command in [
+            r#"printf '%s\n' 'write <<EOF here'"#,
+            r#"echo "write <<EOF here""#,
+            r#"echo "write \" <<EOF here""#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\n");
+            let df = parse(&input, "Dockerfile")?;
+            assert_eq!(df.stages.len(), 1);
+            assert_eq!(
+                df.stages[0].instructions[0].cmd,
+                Cmd::Run(Form::Shell(command.into()))
+            );
+        }
+        // A quoted literal does not mask a real heredoc on the same line.
+        let input = concat!(
+            "FROM scratch\n",
+            r#"RUN echo "write <<LITERAL here"; cat <<'EOF'"#,
+            "\nactual body\nEOF\nCMD next\n",
         );
-        // Quoted delimiters still open real heredocs.
-        let df = parse("FROM scratch\nRUN <<'EOF'\necho hi\nEOF\n", "Dockerfile").unwrap();
-        assert_eq!(df.stages.len(), 1);
+        let df = parse(input, "Dockerfile")?;
+        let instructions = &df.stages[0].instructions;
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(
+            instructions[0].cmd,
+            Cmd::Run(Form::Shell(
+                concat!(
+                    r#"echo "write <<LITERAL here"; cat <<'EOF'"#,
+                    "\nactual body\nEOF",
+                )
+                .into()
+            ))
+        );
+        assert_eq!(instructions[1].line, 5);
         // A real heredoc missing its terminator is still an error.
         assert!(error("FROM scratch\nRUN <<EOF\necho hi\n").contains("the heredoc EOF has no end"));
-        // Double quotes get the same treatment as single quotes.
-        assert_eq!(
-            one("RUN echo \"<<EOF\"").cmd,
-            Cmd::Run(Form::Shell("echo \"<<EOF\"".into()))
-        );
+        Ok(())
     }
 
     #[test]
